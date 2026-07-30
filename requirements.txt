@@ -1,0 +1,11 @@
+# Core dependencies for splat-gif
+# Python >= 3.9 recommended
+
+numpy>=1.23,<3
+Pillow>=9.0
+plyfile>=0.9
+moderngl>=5.8
+glfw>=2.6
+
+# Optional: point-cloud fallback / geometry utils
+open3d>=0.18.0
