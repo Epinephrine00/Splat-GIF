@@ -69,6 +69,16 @@ python -m splat_gif scene.ply --gizmo --rotate-x 90
 
 # 출력 경로 직접 지정, 배경색/고도각/프레임 수 지정
 python -m splat_gif scene.ply -o output/demo.gif --bg-color "#1a1a1a" --elevation 30 --frames 90 --fps 24
+
+# 배경색 (PowerShell에서는 # 앞에 따옴표 필수!)
+python -m splat_gif scene.ply --bg-color "#202020"
+python -m splat_gif scene.ply --bg-rgba 0.1 0.1 0.1 1
+python -m splat_gif scene.ply --bg-rgba 32 32 32
+
+# 투명 배경 (A=0). GIF는 1비트 투명만 지원 → 부드러운 알파는 webp 권장
+python -m splat_gif scene.ply --transparent
+python -m splat_gif scene.ply --bg-rgba 0 0 0 0 -o output/out.gif
+python -m splat_gif scene.ply --transparent -o output/out.webp
 ```
 
 ## CLI 옵션
@@ -85,6 +95,7 @@ python -m splat_gif scene.ply -o output/demo.gif --bg-color "#1a1a1a" --elevatio
 | `--orbit-degrees` | `360` | 전체 궤도 회전량(도) |
 | `--fov` | `60` | 시야각(도) |
 | `--up X Y Z` | `0 1 0` | 카메라 up 벡터 |
+| `--target-shift X Y Z` | `0 0 0` | look-at 타겟 월드 오프셋 (프레이밍 미세 조정) |
 | `--fps` | `20` | GIF FPS |
 | `--duration` | `3` | 전체 재생 시간(초) |
 | `--speed` | 없음 | 회전 속도(도/초). 지정 시 duration 대체 |
@@ -92,8 +103,10 @@ python -m splat_gif scene.ply -o output/demo.gif --bg-color "#1a1a1a" --elevatio
 | `--rotate-x/y/z` | `0` | 모델 축별 회전(도) |
 | `--gizmo` | off | 좌표축 gizmo 표시 |
 | `--gizmo-size` | 자동 | gizmo 크기 |
-| `--bg-color` | `#000000` | 배경색 (`#RRGGBB`) |
-| `--bg-rgba` | 없음 | 배경색 숫자 지정 (RGB/RGBA) |
+| `--bg-color` | `#000000` | 배경 hex `#RRGGBB` / `#RRGGBBAA`. PowerShell은 따옴표 필요 |
+| `--bg-rgba` | 없음 | 배경 `R G B [A]` (0~1 또는 0~255). `A=0`이면 투명 배경 |
+| `--transparent` | off | 투명 배경 강제 |
+| `--alpha-threshold` | `10` | GIF에서 투명으로 볼 알파 임계값 (0~255) |
 | `--scale-modifier` | `1.0` | 가우시안 스케일 배율 |
 | `--point-size` | `2` | `--force-point-cloud` 시 점 크기 |
 | `--force-point-cloud` | off | 가우시안 대신 포인트클라우드 강제 |

@@ -193,18 +193,31 @@ void main() {
 
 
 def _parse_bg(color: Sequence[float] | str) -> Tuple[float, float, float, float]:
+    """Parse background as RGBA floats in 0..1."""
     if isinstance(color, str):
         text = color.strip().lstrip("#")
-        if len(text) != 6:
-            raise ValueError(f"Invalid hex color: {color}")
-        rgb = [int(text[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
-        return float(rgb[0]), float(rgb[1]), float(rgb[2]), 1.0
+        if len(text) == 6:
+            rgb = [int(text[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+            return float(rgb[0]), float(rgb[1]), float(rgb[2]), 1.0
+        if len(text) == 8:
+            rgba = [int(text[i : i + 2], 16) / 255.0 for i in (0, 2, 4, 6)]
+            return float(rgba[0]), float(rgba[1]), float(rgba[2]), float(rgba[3])
+        raise ValueError(f"Invalid hex color: {color} (use #RRGGBB or #RRGGBBAA)")
+
     vals = [float(c) for c in color]
     if len(vals) == 3:
         vals.append(1.0)
-    if any(v > 1.0 for v in vals[:3]):
-        vals = [v / 255.0 if i < 3 else v for i, v in enumerate(vals)]
-    return float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3])
+    if len(vals) != 4:
+        raise ValueError("Background color must be RGB or RGBA")
+    # Allow 0..255 channel inputs (common CLI habit).
+    if any(v > 1.0 for v in vals):
+        vals = [v / 255.0 for v in vals]
+    vals = [float(np.clip(v, 0.0, 1.0)) for v in vals]
+    return vals[0], vals[1], vals[2], vals[3]
+
+
+def bg_wants_transparency(color: Sequence[float] | str) -> bool:
+    return _parse_bg(color)[3] < 1.0 - 1e-6
 
 
 def _orbit_eye(
@@ -212,29 +225,56 @@ def _orbit_eye(
     distance: float,
     azimuth_deg: float,
     elevation_deg: float,
+    up: Sequence[float] = (0.0, 1.0, 0.0),
 ) -> np.ndarray:
+    """Place the camera on a sphere around ``center``, relative to ``up``."""
+    up_n = np.asarray(up, dtype=np.float64)
+    up_n = up_n / max(np.linalg.norm(up_n), 1e-12)
+
+    # Build an orthonormal basis with `up` as the polar axis.
+    helper = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    if abs(np.dot(up_n, helper)) > 0.9:
+        helper = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    east = np.cross(up_n, helper)
+    east = east / max(np.linalg.norm(east), 1e-12)
+    north = np.cross(east, up_n)
+    north = north / max(np.linalg.norm(north), 1e-12)
+
+    # Keep away from exact poles so the look-at basis stays well-defined.
+    el = float(np.clip(elevation_deg, -89.0, 89.0))
     az = np.deg2rad(azimuth_deg)
-    el = np.deg2rad(elevation_deg)
-    return center + np.array(
-        [
-            distance * np.cos(el) * np.sin(az),
-            distance * np.sin(el),
-            distance * np.cos(el) * np.cos(az),
-        ],
-        dtype=np.float64,
+    elr = np.deg2rad(el)
+    offset = (
+        (distance * np.cos(elr) * np.sin(az)) * east
+        + (distance * np.sin(elr)) * up_n
+        + (distance * np.cos(elr) * np.cos(az)) * north
     )
+    return center + offset
 
 
 def _look_at(eye: np.ndarray, center: np.ndarray, up: np.ndarray) -> np.ndarray:
-    """OpenGL view matrix: camera looks down -Z, Y up."""
+    """OpenGL view matrix: camera looks down -Z, Y up. Stable near elevation poles."""
     eye = np.asarray(eye, dtype=np.float64)
     center = np.asarray(center, dtype=np.float64)
     up = np.asarray(up, dtype=np.float64)
+    up_n = up / max(np.linalg.norm(up), 1e-12)
+
     f = center - eye
-    f = f / np.linalg.norm(f)
-    s = np.cross(f, up)
-    s = s / np.linalg.norm(s)
+    f = f / max(np.linalg.norm(f), 1e-12)
+
+    s = np.cross(f, up_n)
+    s_norm = np.linalg.norm(s)
+    if s_norm < 1e-6:
+        # Viewing nearly along up — pick a fallback axis.
+        alt = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        if abs(np.dot(f, alt)) > 0.9:
+            alt = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        s = np.cross(f, alt)
+        s_norm = np.linalg.norm(s)
+    s = s / max(s_norm, 1e-12)
     u = np.cross(s, f)
+    u = u / max(np.linalg.norm(u), 1e-12)
+
     m = np.eye(4, dtype=np.float64)
     m[0, :3] = s
     m[1, :3] = u
@@ -407,11 +447,19 @@ class GaussianSplatGLRenderer:
         focal = self.height / (2.0 * tan_fovy)
 
         bg = _parse_bg(bg_color)
+        transparent = bg[3] < 1.0 - 1e-6
+        # Transparent background: clear to zero alpha. RGB of bg is ignored.
+        if transparent:
+            clear_rgba = (0.0, 0.0, 0.0, 0.0)
+        else:
+            clear_rgba = bg
+
         self.fbo.use()
         self.ctx.viewport = (0, 0, self.width, self.height)
-        self.ctx.clear(bg[0], bg[1], bg[2], bg[3])
+        self.ctx.clear(*clear_rgba)
         self.ctx.enable(self._moderngl.BLEND)
         self.ctx.disable(self._moderngl.DEPTH_TEST)
+        # Straight-alpha over; works for both opaque and transparent clears.
         self.ctx.blend_func = (
             self._moderngl.SRC_ALPHA,
             self._moderngl.ONE_MINUS_SRC_ALPHA,
@@ -434,6 +482,12 @@ class GaussianSplatGLRenderer:
             self.ctx.enable(self._moderngl.DEPTH_TEST)
             self.gizmo_prog["mvp"].write(mvp.T.tobytes())
             self.gizmo_vao.render(mode=self._moderngl.LINES)
+
+        if transparent:
+            data = self.fbo.read(components=4, alignment=1)
+            arr = np.frombuffer(data, dtype=np.uint8).reshape(self.height, self.width, 4)
+            arr = np.flipud(arr)
+            return Image.fromarray(arr.copy(), mode="RGBA")
 
         data = self.fbo.read(components=3, alignment=1)
         arr = np.frombuffer(data, dtype=np.uint8).reshape(self.height, self.width, 3)
@@ -458,8 +512,9 @@ def render_orbit_gaussian_frames(
     gizmo_size: Optional[float] = None,
     scale_modifier: float = 1.0,
     up: Sequence[float] = (0.0, 1.0, 0.0),
+    target_shift: Sequence[float] = (0.0, 0.0, 0.0),
 ) -> List[Image.Image]:
-    center = cloud.center
+    center = cloud.center + np.asarray(target_shift, dtype=np.float64)
     extent = cloud.extent
     if distance is None:
         distance = max(extent * distance_scale, 1e-3)
@@ -470,7 +525,7 @@ def render_orbit_gaussian_frames(
         for i in range(num_frames):
             t = i / num_frames if num_frames else 0.0
             azimuth = start_azimuth_deg + orbit_degrees * t
-            eye = _orbit_eye(center, distance, azimuth, elevation_deg)
+            eye = _orbit_eye(center, distance, azimuth, elevation_deg, up=up)
             frames.append(
                 renderer.render_view(
                     eye=eye,

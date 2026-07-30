@@ -35,13 +35,39 @@ class GaussianCloud:
 
     @property
     def center(self) -> np.ndarray:
-        return self.means.mean(axis=0).astype(np.float64)
+        """Stable framing center: AABB mid of sufficiently opaque gaussians."""
+        return self.framing_center()
+
+    def framing_center(self, opacity_floor: float = 0.05) -> np.ndarray:
+        """
+        Look-at target that keeps the visible object near image center.
+
+        Opacity-weighted means bias toward dense bases and leave thin parts
+        (necks/legs) clipped. Use a percentile-trimmed AABB center of opaque
+        gaussians so tall objects stay framed.
+        """
+        opac = self.opacities.astype(np.float64)
+        means = self.means.astype(np.float64)
+        mask = opac >= float(opacity_floor)
+        if int(mask.sum()) < 32:
+            mask = opac >= float(np.quantile(opac, 0.5))
+        pts = means[mask]
+        if pts.shape[0] == 0:
+            return means.mean(axis=0)
+
+        lo = np.percentile(pts, 2, axis=0)
+        hi = np.percentile(pts, 98, axis=0)
+        return (0.5 * (lo + hi)).astype(np.float64)
 
     @property
     def extent(self) -> float:
-        mins = self.means.min(axis=0)
-        maxs = self.means.max(axis=0)
-        return float(max(np.linalg.norm(maxs - mins), 1e-6))
+        opac = self.opacities.astype(np.float64)
+        means = self.means.astype(np.float64)
+        mask = opac >= 0.05
+        pts = means[mask] if np.any(mask) else means
+        lo = np.percentile(pts, 5, axis=0)
+        hi = np.percentile(pts, 95, axis=0)
+        return float(max(np.linalg.norm(hi - lo), 1e-6))
 
     def colors_dc(self) -> np.ndarray:
         return np.clip(self.f_dc * _SH_C0 + 0.5, 0.0, 1.0).astype(np.float32)

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from splat_gif import __version__
-from splat_gif.gif_writer import save_gif
+from splat_gif.gif_writer import save_animation
 from splat_gif.gs_data import apply_model_rotation, load_gaussian_ply
 from splat_gif.gs_gl_renderer import render_orbit_gaussian_frames
 from splat_gif.ply_loader import load_splat_geometry
@@ -93,6 +93,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar=("X", "Y", "Z"),
         help="카메라 up 벡터",
     )
+    cam.add_argument(
+        "--target-shift",
+        type=float,
+        nargs=3,
+        default=(0.0, 0.0, 0.0),
+        metavar=("X", "Y", "Z"),
+        help="look-at 타겟을 월드 좌표로 이동 (프레이밍 미세 조정)",
+    )
 
     # Animation timing
     anim = parser.add_argument_group("애니메이션")
@@ -159,15 +167,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--bg-color",
         type=str,
         default="#000000",
-        help="배경색 (#RRGGBB 또는 R G B[ A] 형태는 --bg-rgba 사용)",
+        help='배경색 hex "#RRGGBB" 또는 "#RRGGBBAA". PowerShell에서는 따옴표 필수',
     )
     look.add_argument(
         "--bg-rgba",
-        type=float,
         nargs="+",
         default=None,
         metavar="C",
-        help="배경색을 0~1 또는 0~255 숫자로 지정 (3 또는 4개)",
+        help=(
+            "배경 R G B [A]. 0~1 또는 0~255. "
+            "A<1(또는 0~255에서 A<255)이면 투명 배경. 예: --bg-rgba 0 0 0 0"
+        ),
+    )
+    look.add_argument(
+        "--transparent",
+        action="store_true",
+        help="투명 배경 강제 (GIF는 1비트 투명, 부드러운 알파는 -o out.webp 권장)",
+    )
+    look.add_argument(
+        "--alpha-threshold",
+        type=int,
+        default=10,
+        help="GIF 투명 판정 임계값 (0~255). 이보다 낮은 알파 픽셀을 투명 처리",
     )
     look.add_argument(
         "--scale-modifier",
@@ -279,11 +300,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             orbit_degrees=args.orbit_degrees,
         )
 
-    bg_color: object
-    if args.bg_rgba is not None:
-        bg_color = args.bg_rgba
+    if args.transparent:
+        bg_color = [0.0, 0.0, 0.0, 0.0]
+    elif args.bg_rgba is not None:
+        try:
+            bg_color = [float(v) for v in args.bg_rgba]
+        except ValueError:
+            parser.error(
+                "--bg-rgba 는 숫자만 받습니다. 예: --bg-rgba 0 0 0 0  "
+                'hex는 --bg-color "#00000000" 를 쓰세요 (PowerShell에선 따옴표 필요).'
+            )
+        if len(bg_color) not in (3, 4):
+            parser.error("--bg-rgba 는 R G B 또는 R G B A (3~4개)여야 합니다")
     else:
         bg_color = args.bg_color
+
+    # Infer transparency for logging / webp suggestion.
+    from splat_gif.gs_gl_renderer import bg_wants_transparency
+
+    wants_alpha = bool(args.transparent) or bg_wants_transparency(bg_color)
 
     if not args.quiet:
         backend_name = "pointcloud" if args.force_point_cloud else "gaussian-opengl"
@@ -345,23 +380,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             gizmo_size=args.gizmo_size,
             scale_modifier=args.scale_modifier,
             up=tuple(args.up),
+            target_shift=tuple(args.target_shift),
         )
         backend = "gaussian-opengl"
 
     if not args.quiet:
         print(f"[splat-gif] 렌더 백엔드: {backend}")
 
-    saved = save_gif(
+    if wants_alpha and output_path.suffix.lower() == ".gif" and not args.quiet:
+        print(
+            "[splat-gif] 투명 배경: GIF는 완전 투명/불투명만 지원합니다. "
+            "부드러운 알파가 필요하면 -o output/name.webp 를 사용하세요."
+        )
+
+    saved, fmt = save_animation(
         frames,
         output_path,
         fps=args.fps,
         colors=colors,
         loop=args.loop,
         optimize=not args.no_optimize,
+        alpha_threshold=max(0, min(int(args.alpha_threshold), 255)),
     )
 
     if not args.quiet:
-        print(f"[splat-gif] GIF 저장 완료: {saved.resolve()}")
+        print(f"[splat-gif] {fmt.upper()} 저장 완료: {saved.resolve()}")
     else:
         print(str(saved.resolve()))
     return 0
