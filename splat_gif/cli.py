@@ -5,18 +5,47 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 from splat_gif import __version__
 from splat_gif.gif_writer import save_animation
 from splat_gif.gs_data import apply_model_rotation, load_gaussian_ply
-from splat_gif.gs_gl_renderer import render_orbit_gaussian_frames
+from splat_gif.gs_gl_renderer import bg_wants_transparency, render_orbit_gaussian_frames
 from splat_gif.ply_loader import load_splat_geometry
 from splat_gif.renderer import estimate_num_frames, render_orbit_frames
 
+_SPLAT_SUFFIXES = {".ply", ".splat", ".spz"}
 
-def _default_output_path(input_path: Path, output_dir: Path) -> Path:
-    return output_dir / f"{input_path.stem}_orbit.gif"
+
+def _default_output_path(input_path: Path, output_dir: Path, ext: str = ".gif") -> Path:
+    if not ext.startswith("."):
+        ext = f".{ext}"
+    return output_dir / f"{input_path.stem}_orbit{ext}"
+
+
+def _collect_input_files(input_path: Path, recursive: bool) -> List[Path]:
+    """Return splat files from a single file or a directory."""
+    if input_path.is_file():
+        return [input_path]
+
+    if not input_path.is_dir():
+        return []
+
+    pattern_iter = input_path.rglob("*") if recursive else input_path.iterdir()
+    files = [
+        p
+        for p in pattern_iter
+        if p.is_file() and p.suffix.lower() in _SPLAT_SUFFIXES
+    ]
+    return sorted(files, key=lambda p: str(p).lower())
+
+
+def _batch_output_dir(input_dir: Path, output_root: Path) -> Path:
+    """Map input folder ``data/`` → ``output/data/``."""
+    name = input_dir.resolve().name
+    if not name or name in {".", ".."}:
+        name = "batch"
+    return output_root / name
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -31,20 +60,35 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "input",
         type=Path,
-        help="입력 PLY / splat 파일 경로",
+        help="입력 PLY/splat 파일, 또는 폴더(폴더면 내부 파일을 일괄 처리)",
     )
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
         default=None,
-        help="출력 GIF 경로 (기본: output/<입력파일명>_orbit.gif)",
+        help=(
+            "단일 파일 입력 시 출력 경로. "
+            "폴더 입력 시 출력 폴더(기본: output/<입력폴더명>/)"
+        ),
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("output"),
-        help="--output 미지정 시 GIF를 저장할 디렉터리",
+        help="출력 루트 디렉터리 (폴더 입력 시 output/<입력폴더명>/ 에 저장)",
+    )
+    parser.add_argument(
+        "--recursive",
+        "-r",
+        action="store_true",
+        help="폴더 입력 시 하위 폴더까지 재귀 탐색",
+    )
+    parser.add_argument(
+        "--ext",
+        type=str,
+        default=".gif",
+        help="기본 출력 확장자 (.gif 또는 .webp). -o 로 지정한 확장자가 우선",
     )
 
     # Camera / orbit
@@ -262,23 +306,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
-    input_path = Path(args.input)
-    if not input_path.is_file():
-        parser.error(f"입력 파일을 찾을 수 없습니다: {input_path}")
-
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    if args.output is None:
-        output_path = _default_output_path(input_path, output_dir)
-    else:
-        output_path = Path(args.output)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
+def _resolve_render_options(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> Tuple[int, int, int, int, object, bool]:
     if args.resolution is not None:
         width, height = int(args.resolution[0]), int(args.resolution[1])
     else:
@@ -301,7 +332,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     if args.transparent:
-        bg_color = [0.0, 0.0, 0.0, 0.0]
+        bg_color: object = [0.0, 0.0, 0.0, 0.0]
     elif args.bg_rgba is not None:
         try:
             bg_color = [float(v) for v in args.bg_rgba]
@@ -315,17 +346,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         bg_color = args.bg_color
 
-    # Infer transparency for logging / webp suggestion.
-    from splat_gif.gs_gl_renderer import bg_wants_transparency
-
     wants_alpha = bool(args.transparent) or bg_wants_transparency(bg_color)
+    return width, height, colors, num_frames, bg_color, wants_alpha
 
+
+def _process_one(
+    input_path: Path,
+    output_path: Path,
+    args: argparse.Namespace,
+    *,
+    width: int,
+    height: int,
+    colors: int,
+    num_frames: int,
+    bg_color: object,
+    wants_alpha: bool,
+) -> Path:
     if not args.quiet:
         backend_name = "pointcloud" if args.force_point_cloud else "gaussian-opengl"
         print(f"[splat-gif] 렌더 모드: {backend_name}")
         print(f"[splat-gif] 입력: {input_path}")
         print(f"[splat-gif] 출력: {output_path}")
-        print(f"[splat-gif] 해상도: {width}x{height}, 프레임: {num_frames}, fps: {args.fps}, 색상: {colors}")
+        print(
+            f"[splat-gif] 해상도: {width}x{height}, 프레임: {num_frames}, "
+            f"fps: {args.fps}, 색상: {colors}"
+        )
 
     if args.force_point_cloud:
         geometry, material, center, extent, mode = load_splat_geometry(
@@ -390,9 +435,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if wants_alpha and output_path.suffix.lower() == ".gif" and not args.quiet:
         print(
             "[splat-gif] 투명 배경: GIF는 완전 투명/불투명만 지원합니다. "
-            "부드러운 알파가 필요하면 -o output/name.webp 를 사용하세요."
+            "부드러운 알파가 필요하면 -o xxx.webp 또는 --ext .webp 를 사용하세요."
         )
 
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     saved, fmt = save_animation(
         frames,
         output_path,
@@ -407,6 +453,104 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[splat-gif] {fmt.upper()} 저장 완료: {saved.resolve()}")
     else:
         print(str(saved.resolve()))
+    return saved
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    input_path = Path(args.input)
+    if not input_path.exists():
+        parser.error(f"입력 경로를 찾을 수 없습니다: {input_path}")
+
+    width, height, colors, num_frames, bg_color, wants_alpha = _resolve_render_options(
+        parser, args
+    )
+
+    ext = args.ext if str(args.ext).startswith(".") else f".{args.ext}"
+    ext = ext.lower()
+    if ext not in {".gif", ".webp"}:
+        parser.error("--ext 는 .gif 또는 .webp 만 지원합니다")
+
+    # ---- folder batch mode ----
+    if input_path.is_dir():
+        files = _collect_input_files(input_path, recursive=bool(args.recursive))
+        if not files:
+            parser.error(
+                f"폴더에서 처리할 splat 파일(.ply/.splat/.spz)을 찾지 못했습니다: {input_path}"
+            )
+
+        if args.output is not None:
+            batch_out = Path(args.output)
+        else:
+            batch_out = _batch_output_dir(input_path, Path(args.output_dir))
+        batch_out.mkdir(parents=True, exist_ok=True)
+
+        if not args.quiet:
+            print(f"[splat-gif] 폴더 일괄 처리: {input_path} → {batch_out}")
+            print(f"[splat-gif] 대상 파일 {len(files)}개")
+
+        failures: List[Tuple[Path, str]] = []
+        for i, src in enumerate(files, start=1):
+            if args.recursive:
+                rel = src.relative_to(input_path)
+                out_path = batch_out / rel.parent / f"{src.stem}_orbit{ext}"
+            else:
+                out_path = batch_out / f"{src.stem}_orbit{ext}"
+
+            if not args.quiet:
+                print(f"\n[splat-gif] ({i}/{len(files)}) {src.name}")
+            try:
+                _process_one(
+                    src,
+                    out_path,
+                    args,
+                    width=width,
+                    height=height,
+                    colors=colors,
+                    num_frames=num_frames,
+                    bg_color=bg_color,
+                    wants_alpha=wants_alpha,
+                )
+            except Exception as exc:
+                failures.append((src, str(exc)))
+                print(f"[splat-gif] 실패: {src} → {exc}", file=sys.stderr)
+
+        if not args.quiet:
+            ok = len(files) - len(failures)
+            print(f"\n[splat-gif] 일괄 처리 완료: 성공 {ok}/{len(files)}, 실패 {len(failures)}")
+            if failures:
+                for src, err in failures:
+                    print(f"  - {src}: {err}")
+        return 1 if failures else 0
+
+    # ---- single file mode ----
+    if not input_path.is_file():
+        parser.error(f"입력 파일을 찾을 수 없습니다: {input_path}")
+
+    output_root = Path(args.output_dir)
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    if args.output is None:
+        output_path = _default_output_path(input_path, output_root, ext=ext)
+    else:
+        output_path = Path(args.output)
+        if output_path.suffix.lower() not in {".gif", ".webp"}:
+            # Treat as directory when no animation extension is given.
+            output_path = _default_output_path(input_path, output_path, ext=ext)
+
+    _process_one(
+        input_path,
+        output_path,
+        args,
+        width=width,
+        height=height,
+        colors=colors,
+        num_frames=num_frames,
+        bg_color=bg_color,
+        wants_alpha=wants_alpha,
+    )
     return 0
 
 

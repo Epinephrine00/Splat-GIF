@@ -50,6 +50,13 @@ python -m splat_gif path/to/model.ply
 
 # 결과물 기본 경로: output/<파일명>_orbit.gif
 # output 폴더가 없으면 자동 생성됩니다.
+
+# 폴더 일괄 처리: data/ 안 모든 .ply/.splat/.spz
+# 결과는 output/data/<파일명>_orbit.gif
+python -m splat_gif data/ --rotate-x 270 --transparent
+
+# 하위 폴더까지 재귀 + webp
+python -m splat_gif data/ -r --ext .webp
 ```
 
 Windows에서 venv를 쓰는 경우:
